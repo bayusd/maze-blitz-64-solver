@@ -365,6 +365,7 @@ def main():
     result = solve(data)
     with open(out_path, "wb") as fh:
         fh.write(result)
+    os.chmod(out_path, 0o644)
 
 
 if __name__ == "__main__":
