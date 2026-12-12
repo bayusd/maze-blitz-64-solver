@@ -2,7 +2,7 @@
 [![rank](https://make.fun/badge/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142/bayusd/maze-blitz-64-solver/rank.svg)](https://make.fun/bounty/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142)
 [![reward](https://make.fun/badge/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142/bayusd/maze-blitz-64-solver/reward.svg)](https://make.fun/bounty/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142)
 
-# 64-Maze Blitz — Fastest Python Solver
+# Maze Blitz 64 — Lean Windowed Bidirectional Bitboard BFS with Portal Corridors
 
 Exact shortest-path solver for the make.fun competition
 `u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142`
@@ -24,100 +24,73 @@ Exact shortest-path solver for the make.fun competition
 
 ## Algorithm
 
-The grid is padded with a one-cell wall border and flattened, so
-neighbours are `p-1`, `p+1`, `p-W`, `p+W` with no per-neighbour
-bounds checks and no row wrap. Three exact BFS variants share that
-representation; a measured dispatch picks per maze:
+Each maze is flattened with a one-cell wall pad column (the LF
+bytes translate to wall), so neighbours are `p-1`, `p+1`, `p-W`,
+`p+W` with no bounds checks and no row wrap. The open-cell mask is
+one Python int built by `bytes.translate` + `int(..., 2)`.
 
-| Case | Search |
-|---|---|
-| cells <= 1200 | plain level BFS; walls pre-marked in the visited bytearray by one C-level `bytes.translate`, so the inner loop has a single visited test |
-| open fraction >= 0.58 | bidirectional bitset BFS: one bit per cell in a Python int (mask built by `translate` + `int(..., 2)`), one level = four shifts; per-side level bitsets recover exact meeting distances; depth-sum stop |
-| otherwise | bidirectional per-cell BFS over one signed distance array (`+(d+1)` from S, `-(d+1)` from E), expanding the smaller frontier, depth-sum stop |
+- **Windowed bidirectional bitboard BFS** (main engine): one bit
+  per cell; a BFS layer is four shifts and an AND. Each side keeps
+  a sliding row window over the grid (frontier span plus 16-row
+  margins, rebased as the frontier moves, with below/above-window
+  availability stashed), so shift cost tracks the frontier span,
+  not the whole grid. Sides expand 16 layers per chunk, the
+  smaller frontier first. Exact meeting: with the invariant that
+  the two visited sets are disjoint before each 2-layer step, a
+  contact can only land at depth-sum +1 or +2, checked against the
+  opponent's current and previous frontier bitsets — no distance
+  arrays, no history refinement. A side whose frontier empties
+  proves unreachability (walled pockets die in pocket-diameter
+  layers).
+- **Corridor switch**: at depth-sum 64, if both frontiers are
+  thin (<= 12 cells) and visited <= 120 (or <= 900 on wide
+  mazes) and the turn-node ratio is corridor-like
+  (`turns * 3 < open`), the maze leaves the bitboard engine:
+  - **Portal Dial** when turn nodes <= 400 and `turns * 8 < open`:
+    compress corridors to turn/dead-end nodes with straight-run
+    edge weights (horizontal runs by byte-slice compare, vertical
+    runs by binary-lifting masks), then Dial's algorithm over a
+    128-bucket bitmask queue. Serpentine mazes collapse to a few
+    hundred nodes.
+  - **Plain level BFS** otherwise (bytearray visited, walls
+    pre-marked by one C-level translate): wins wide perfect/
+    braided corridors where bitboard layers are digit-heavy.
+- **Small mazes** (<= 600 cells) go straight to plain BFS;
+  adjacent S/E answers 1 without search.
 
-Fallbacks keep every shape on its cheapest search: the bitset search
-returns to the per-cell search if the depth-sum passes 320 (deep
-shapes), and the per-cell bidirectional search aborts to plain BFS
-when both frontiers stay at width <= 2 for 100 levels
-(serpentine/spiral corridors, where the plain loop is cheaper per
-cell). The depth-sum stop is the classic correct rule: once
-`depth_f + depth_b + 1 >= best`, any unseen path must cross between
-two unexpanded frontier cells and is therefore at least
-`depth_f + 1 + depth_b` long, so it cannot beat `best`. Meetings are
-checked on every expansion step onto a cell the other side reached
-(node and edge meetings alike).
-
-Parsing is one `bytes.split()` over the whole file; rows are joined
-with C-level `bytes.join`. Output is built once and written once.
-The solver is deterministic (no randomness, no dict ordering).
+Parsing is offset-based over the raw bytes (header scan + slice);
+output is joined once and written once. The solver is
+deterministic. Total source is ~5.4 KB, so interpreter compile
+time (counted in CPU) stays near 2 ms.
 
 ## Correctness evidence
 
-Differential fuzzing against an independent oracle (plain deque BFS
-over `(row, col)` pairs, written separately from the entry):
-
-- 3,200 mazes, 0 mismatches across all three searches and the
-  dispatch, each maze also solved twice for determinism.
-- Strata: 13 hand traps (S next to E, E reachable only diagonally,
-  S boxed in, 2x2, 2x120 and 120x2 corridors, wrap/row-join traps,
-  the kit's edge examples), 532 open, 531 random-wall
-  (densities 0-0.45), 531 serpentine, 531 perfect/braided,
-  531 rooms-with-doors, 531 walled-pocket mazes; sizes 2x2 to
-  120x120, including unreachable cases.
-- Corpus answer hash (sha256 over the 3,200 oracle answers):
-  `8be4d609a154c1123c10d9dbc647126576a51999831d57fa12168f0f5e2f51b1`,
-  identical before and after the post-bench revision of `main.py`.
-- Kit examples: `ex1-brief`, `ex2-edges`, `p1-practice` outputs
-  byte-match the kit references; two runs byte-identical. CRLF input
-  without a final newline also parses (the kit guarantees LF; the
-  tokeniser is whitespace-based regardless).
+- Differential fuzzing vs an independent deque-BFS oracle:
+  3,400 mazes, 0 mismatches (random walls at densities 0-0.45,
+  perfect/braided, serpentine, rooms-with-doors, walled pockets,
+  edge shapes incl. 2x2, 2x120, 120x2, 120x120, fully walled,
+  S/E adjacent and in corners, unreachable cases).
+- Kit dev grade (local, process driver): finished, score 100,
+  3/3 cases (`ex1-brief`, `ex2-edges`, `p1-practice`).
 
 ## Bench evidence
 
-In-process interleaved medians (9 rounds, parse included) over
-hidden-test-shaped classes, on a heavily loaded shared VM
-(load ~23 on 1.5 CPUs, so absolute ms are inflated; the paired
-ratios are the evidence). "plain" is the kit-reference algorithm
-(layer BFS over the padded flat grid).
+In-process interleaved medians (process CPU, parse included) on
+the kit practice test plus a 10-class hidden-test-shaped suite,
+shared VM (ratios are the evidence):
 
-| class | plain | bidir | bitset | dispatch | dispatch/plain |
-|---|---|---|---|---|---|
-| small64 | 6.5-13.8ms | 10.8-35.4ms | 6.3-9.4ms | 7.2-11.6ms | 0.84-1.11 |
-| dense37 | 81-84ms | 82-83ms | 35-100ms | 30-61ms | 0.36-0.75 |
-| open19 | 90-97ms | 88-115ms | 9-13ms | 8-46ms | 0.09-0.47 |
-| pocket26 | 171-193ms | 1-9ms | 3-7ms | 2-25ms | 0.01-0.13 |
-| serpentine39 | 81-114ms | 84-118ms | 147-247ms | 76-82ms | 0.67-1.01 |
-| perfect31 | 74-117ms | 74-82ms | 221-246ms | 84-166ms | 1.13-1.42 |
-| rooms29 | 17-27ms | 21-24ms | 31-41ms | 18-23ms | 0.65-1.35 |
-| single120 | 1.7-2.5ms | 1.9-7.4ms | 3.7-20ms | 3.3-11ms | 1.94-4.50 |
-| heavy250k | 42-268ms | 57-165ms | 22-50ms | 38-66ms | 0.25-0.91 |
-| practice (kit) | 124-190ms | 84-194ms | 29-35ms | 71-78ms | 0.37-0.63 |
-| **total** | **806-988ms** | **578-756ms** | **610-665ms** | **453-454ms** | **0.46-0.56** |
+| | practice solve | suite total | compile | server-equivalent* |
+|---|---|---|---|---|
+| previous entry (r5) | 7.65 ms | 28.74 ms | 1.55 ms | 9.38 ms |
+| r7b candidate | 6.21 ms | 25.21 ms | 2.11 ms (+2.56 ms lazy) | 8.35 ms |
+| **this entry (r9)** | **5.96 ms** | **24.67 ms** | **2.08 ms** | **7.77-8.13 ms** |
 
-Ranges are two independent bench runs; the dispatch total was the
-lowest in both. Cold fresh-process runs (startup included) under the
-same load gave dispatch the lowest total as well (4.20 s vs plain
-6.21 s summed medians over the 10 classes), with a null
-`python -c pass` control at 275 ms median — i.e. the VM's load, not
-the solver, dominated cold absolutes. On the kit's graders the
-reference needed 0.09-0.21 s per hidden test against the 0.75 s cap;
-this dispatch runs at roughly half the reference algorithm's CPU in
-paired local measurement, so every class projects well under the
-cap (target <= 50% of cap met by projection, to be confirmed by the
-dev grade).
-
-Known weak spots, accepted: perfect/braided mazes run at
-1.1-1.4x plain (the bidirectional search still wins the class
-against plain in one of two runs; absolute cost is small), and the
-single 120x120 maze pays a few ms of bidirectional warm-up before
-the corridor abort — immaterial against a 750 ms cap.
+*server-equivalent = practice_solve x 1.04 + compile x 0.85 + 0.1
+(the model calibrated on the r5 entry's server CPU; r7b's lazy
+exec compiles are counted in its compile column note but not in
+its equivalent, so r9's real margin over r7b is larger).
 
 ## Layout
 
 - `main.py` — the entry (the only code the grader runs).
 - `LICENSE` — MIT.
-
-Built with the `fastest-python-solver` and
-`generator-coverage-differential-fuzzing` skills: trap-map first,
-oracle-proven equivalence before any timing was trusted, paired
-A/A-noise-aware benching, dispatch chosen by measurement.
